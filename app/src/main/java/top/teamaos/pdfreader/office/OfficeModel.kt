@@ -34,6 +34,9 @@ data class TextSpan(
     val highlight: Int = 0,
     /** -1 below the line, 0 on it, 1 above it. */
     val script: Int = 0,
+    /** The typeface the document names, e.g. "Calibri". Null is the phone's own. Slides only. */
+    val fontFamily: String? = null,
+    val letterSpacingPt: Float = 0f,
 ) {
     companion object {
         const val DEFAULT_SIZE_PT = 11f
@@ -56,6 +59,16 @@ data class Paragraph(
     val background: Int = 0,
     /** Drawn as a rule under the paragraph; used for headings and horizontal rules. */
     val ruleBelow: Boolean = false,
+    // Slides place their paragraphs more exactly than flowing documents need.
+    val marginLeftPt: Float = 0f,
+    /** Where the first line starts relative to [marginLeftPt]; negative hangs the bullet out. */
+    val firstIndentPt: Float = 0f,
+    /** A fixed line height, or 0 to space by [lineSpacing]. */
+    val lineHeightPt: Float = 0f,
+    /** 0 takes the colour of the text the bullet leads. */
+    val markerColour: Int = 0,
+    val markerScale: Float = 1f,
+    val tabStopsPt: List<Float> = emptyList(),
 ) {
     val plainText: String get() = spans.joinToString("") { it.text }
 }
@@ -106,6 +119,13 @@ sealed class SlideItem {
         val fill: Int = 0,
         /** 0 top, 1 middle, 2 bottom. */
         val verticalAlign: Int = 0,
+        val insetLeftPt: Float = DEFAULT_INSET_PT,
+        val insetTopPt: Float = DEFAULT_INSET_PT,
+        val insetRightPt: Float = DEFAULT_INSET_PT,
+        val insetBottomPt: Float = DEFAULT_INSET_PT,
+        val wrap: Boolean = true,
+        /** Degrees clockwise about the middle of the box. */
+        val rotation: Float = 0f,
     ) : SlideItem()
 
     data class Picture(
@@ -114,6 +134,14 @@ sealed class SlideItem {
         override val widthPt: Float,
         override val heightPt: Float,
         val data: ByteArray,
+        /** Fractions cut from the left, top, right and bottom of the picture. */
+        val crop: FloatArray? = null,
+        val alpha: Float = 1f,
+        val rotation: Float = 0f,
+        val flipH: Boolean = false,
+        val flipV: Boolean = false,
+        /** The outline the picture is cut to, by its DrawingML name. */
+        val preset: String = "rect",
     ) : SlideItem() {
         override fun equals(other: Any?) = this === other
         override fun hashCode() = System.identityHashCode(this)
@@ -126,7 +154,38 @@ sealed class SlideItem {
         override val heightPt: Float,
         val fill: Int,
         val stroke: Int,
+        val strokeWidthPt: Float = 0f,
+        val gradient: SlideGradient? = null,
+        /** The DrawingML preset name; "rect" unless [custom] is given. */
+        val preset: String = "rect",
+        val adjust: Map<String, Float> = emptyMap(),
+        val custom: List<SlidePath>? = null,
+        val rotation: Float = 0f,
+        val flipH: Boolean = false,
+        val flipV: Boolean = false,
+        /** Dash and gap lengths, in line widths. */
+        val dash: FloatArray? = null,
+        val headArrow: Boolean = false,
+        val tailArrow: Boolean = false,
     ) : SlideItem()
+
+    companion object {
+        const val DEFAULT_INSET_PT = 6f
+    }
+}
+
+class SlideGradient(
+    val colours: IntArray,
+    val positions: FloatArray,
+    /** Degrees clockwise from left-to-right. */
+    val angle: Float,
+    val radial: Boolean = false,
+)
+
+/** A freeform outline. Coordinates are fractions of the shape's box. */
+class SlidePath(val commands: List<Command>, val filled: Boolean, val stroked: Boolean) {
+    /** [kind] is M, L, C, Q, A (radii, start angle, sweep) or Z. */
+    class Command(val kind: Char, val values: FloatArray)
 }
 
 /**
@@ -163,6 +222,9 @@ sealed class Section {
         val items: List<SlideItem>,
         val background: Int = 0xFFFFFFFF.toInt(),
         val notes: String = "",
+        val transition: SlideTransition? = null,
+        /** The animations, one entry per tap, played only in the slide show. */
+        val steps: List<SlideStep> = emptyList(),
     ) : Section()
 
     companion object {

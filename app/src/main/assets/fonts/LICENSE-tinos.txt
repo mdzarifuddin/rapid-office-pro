@@ -1,0 +1,4 @@
+Tinos (tinos_*.ttf), from the Google Fonts repository (apache/tinos).
+Digitized data copyright (c) 2010-2012 Google Inc. and Monotype Imaging.
+Licensed under the Apache License, Version 2.0:
+https://www.apache.org/licenses/LICENSE-2.0

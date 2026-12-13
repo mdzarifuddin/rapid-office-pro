@@ -83,6 +83,8 @@ object OdfParser {
         val colour: Int? = null,
         val align: Align? = null,
         val columnWidthPt: Float? = null,
+        /** A solid fill behind a slide or a shape; 0 says there is none. */
+        val fill: Int? = null,
     )
 
     /** The page a document or a slide is laid out on, in points. */
@@ -104,8 +106,12 @@ object OdfParser {
     private class Styles {
         val byKey = HashMap<String, Style>()
         val numberedLevels = HashMap<String, MutableSet<Int>>()
+        val unmarkedLevels = HashMap<String, MutableSet<Int>>()
         val layouts = HashMap<String, PageLayout>()
         var masterLayout: String? = null
+
+        /** Each master page's own style, which gives a slide its background when it sets none. */
+        val masterStyles = HashMap<String, String>()
 
         fun read(data: ByteArray) {
             var key: String? = null
@@ -119,6 +125,7 @@ object OdfParser {
             var colour: Int? = null
             var align: Align? = null
             var columnWidth: Float? = null
+            var fill: Int? = null
             var listStyle: String? = null
             var layoutName: String? = null
 
@@ -137,6 +144,7 @@ object OdfParser {
                                 ?: if (name != DEFAULT_NAME) DEFAULT_NAME else null
                             bold = null; italic = null; underline = null; strike = null
                             size = null; colour = null; align = null; columnWidth = null
+                            fill = null
                         }
                         "style:text-properties" -> if (key != null) {
                             OoxmlPackage.attr(parser, "font-weight")?.let {
@@ -150,6 +158,13 @@ object OdfParser {
                                 ?.let { size = it }
                             OoxmlPackage.attr(parser, "color")?.let { colour = OoxmlPackage.colourOf(it, Color.BLACK) }
                         }
+                        "style:graphic-properties", "style:drawing-page-properties" -> if (key != null) {
+                            when (OoxmlPackage.attr(parser, "fill")) {
+                                "solid" -> OoxmlPackage.attr(parser, "fill-color")
+                                    ?.let { fill = OoxmlPackage.colourOf(it, 0) }
+                                "none" -> fill = 0
+                            }
+                        }
                         "style:paragraph-properties" -> if (key != null) {
                             align = alignOf(OoxmlPackage.attr(parser, "text-align"))
                         }
@@ -161,7 +176,12 @@ object OdfParser {
                             val level = OoxmlPackage.attr(parser, "level")?.toIntOrNull()
                             val list = listStyle
                             if (list != null && level != null) {
-                                numberedLevels.getOrPut(list) { HashSet() } += level
+                                val levels = if (OoxmlPackage.attr(parser, "num-format").isNullOrEmpty()) {
+                                    unmarkedLevels
+                                } else {
+                                    numberedLevels
+                                }
+                                levels.getOrPut(list) { HashSet() } += level
                             }
                         }
                         "style:page-layout" -> layoutName = OoxmlPackage.attr(parser, "name")
@@ -175,8 +195,13 @@ object OdfParser {
                                 lengthPt(OoxmlPackage.attr(parser, "margin-bottom")),
                             )
                         }
-                        "style:master-page" -> if (masterLayout == null) {
-                            masterLayout = OoxmlPackage.attr(parser, "page-layout-name")
+                        "style:master-page" -> {
+                            if (masterLayout == null) {
+                                masterLayout = OoxmlPackage.attr(parser, "page-layout-name")
+                            }
+                            val name = OoxmlPackage.attr(parser, "name")
+                            val style = OoxmlPackage.attr(parser, "style-name")
+                            if (name != null && style != null) masterStyles[name] = style
                         }
                     }
                     XmlPullParser.END_TAG -> when (parser.name) {
@@ -184,6 +209,7 @@ object OdfParser {
                             key?.let {
                                 byKey[it] = Style(
                                     parent, bold, italic, underline, strike, size, colour, align, columnWidth,
+                                    fill,
                                 )
                             }
                             key = null
@@ -220,6 +246,20 @@ object OdfParser {
             }
             return Style(null, bold, italic, underline, strike, size, colour, align, width)
         }
+
+        /** The fill a style or anything it inherits from gives, or 0. */
+        fun fill(family: String, name: String?): Int? {
+            var current = name?.let { byKey["$family/$it"] }
+            var depth = 0
+            while (current != null && depth++ < MAX_STYLE_DEPTH) {
+                current.fill?.let { return it }
+                current = current.parent?.let { byKey["$family/$it"] }
+            }
+            return null
+        }
+
+        fun isUnmarked(listStyle: String?, level: Int): Boolean =
+            listStyle != null && unmarkedLevels[listStyle]?.contains(level) == true
 
         fun columnWidth(name: String?): Float? = name?.let { byKey["table-column/$it"]?.columnWidthPt }
 
@@ -351,7 +391,8 @@ object OdfParser {
         private fun flush(paragraph: Open, keepOpen: Boolean) {
             endRun(paragraph)
             if (keepOpen && paragraph.spans.isEmpty()) return
-            val marker = if (markerPending && lists.isNotEmpty()) {
+            val unmarked = lists.isNotEmpty() && styles.isUnmarked(lists.last().style, lists.size)
+            val marker = if (markerPending && lists.isNotEmpty() && !unmarked) {
                 markerPending = false
                 val level = lists.size
                 if (styles.isNumbered(lists.last().style, level)) "${lists.last().counter}." else bulletFor(level)
@@ -706,6 +747,8 @@ object OdfParser {
         var frameClass: String? = null
         var frameParagraphs = mutableListOf<Paragraph>()
         var frameImage: String? = null
+        var frameFill = 0
+        var background = Color.WHITE
 
         val collector = TextCollector(styles) { paragraph, _ ->
             if (frameDepth > 0) frameParagraphs += paragraph
@@ -719,6 +762,10 @@ object OdfParser {
                     items = mutableListOf()
                     pageName = OoxmlPackage.attr(parser, "name").orEmpty()
                     title = ""
+                    val own = styles.fill("drawing-page", OoxmlPackage.attr(parser, "style-name"))
+                    val master = styles.masterStyles[OoxmlPackage.attr(parser, "master-page-name")]
+                    background = (own ?: styles.fill("drawing-page", master))
+                        ?.takeIf { it != 0 } ?: Color.WHITE
                     return@walk
                 }
                 if (!inPage) return@walk
@@ -734,6 +781,9 @@ object OdfParser {
                         frameClass = OoxmlPackage.attr(parser, "class")
                         frameParagraphs = mutableListOf()
                         frameImage = null
+                        frameFill = styles.fill("graphic", OoxmlPackage.attr(parser, "style-name"))
+                            ?: styles.fill("presentation", OoxmlPackage.attr(parser, "style-name"))
+                            ?: 0
                         collector.defaultSizePt = when (frameClass) {
                             "title" -> 32f
                             "subtitle" -> 22f
@@ -758,6 +808,9 @@ object OdfParser {
                             val placed = box[2] > 0f && box[3] > 0f
                             val texts = frameParagraphs.filter { it.spans.isNotEmpty() }
                             val image = frameImage
+                            if (frameFill != 0 && image == null && placed) {
+                                items += SlideItem.Shape(box[0], box[1], box[2], box[3], frameFill, 0)
+                            }
                             if (texts.isNotEmpty()) {
                                 if (title.isBlank() && frameClass == "title") {
                                     title = texts.first().plainText.trim()
@@ -792,7 +845,7 @@ object OdfParser {
                                 widthPt = width,
                                 heightPt = height,
                                 items = items,
-                                background = Color.WHITE,
+                                background = background,
                             )
                         }
                     }

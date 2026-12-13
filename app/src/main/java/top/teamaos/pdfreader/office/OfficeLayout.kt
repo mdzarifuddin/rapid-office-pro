@@ -1,7 +1,11 @@
 package top.teamaos.pdfreader.office
 
 import android.graphics.Color
+import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.RectF
+import android.graphics.Shader
 import android.graphics.Typeface
 import android.text.Layout
 import android.text.SpannableStringBuilder
@@ -14,9 +18,11 @@ import android.text.style.StrikethroughSpan
 import android.text.style.StyleSpan
 import android.text.style.SubscriptSpan
 import android.text.style.SuperscriptSpan
+import android.text.style.TabStopSpan
 import android.text.style.TypefaceSpan
 import android.text.style.UnderlineSpan
 import kotlin.math.ceil
+import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 
@@ -44,6 +50,8 @@ object OfficeLayout {
         /** Which section this page came from, for the contents list and the page label. */
         val sectionIndex: Int,
         val label: String,
+        /** A slide's transition and animations, when it has any. */
+        val playback: SlidePlayback? = null,
     )
 
     sealed class PageItem {
@@ -58,12 +66,38 @@ object OfficeLayout {
             val y: Float,
             val firstLine: Int,
             val lastLine: Int,
+            /** A turn about the box it sits in, for slide text. */
+            val matrix: Matrix? = null,
+            /** Slide text may overhang its lines (tight spacing, italics), so it is not clipped. */
+            val clip: Boolean = true,
         ) : PageItem() {
             val height: Float
                 get() = (layout.getLineBottom(lastLine) - layout.getLineTop(firstLine)).toFloat()
         }
 
-        class Image(val data: ByteArray, val bounds: RectF) : PageItem()
+        class Image(
+            val data: ByteArray,
+            val bounds: RectF,
+            /** Fractions cut from the left, top, right and bottom. */
+            val crop: FloatArray? = null,
+            val alpha: Float = 1f,
+            val matrix: Matrix? = null,
+            val outline: Path? = null,
+            /** A slide's picture shows nothing until it is ready: a grey box would hide what is under it. */
+            val onSlide: Boolean = false,
+        ) : PageItem()
+
+        /** A slide shape, already turned into paths. */
+        class Shape(
+            val fillPath: Path,
+            val strokePath: Path,
+            val fill: Int,
+            val shader: Shader?,
+            val stroke: Int,
+            val strokeWidth: Float,
+            val dash: FloatArray?,
+            val heads: List<Path>,
+        ) : PageItem()
 
         /**
          * A page's worth of spreadsheet rows, drawn straight from [data] by the view.
@@ -324,7 +358,10 @@ object OfficeLayout {
             fill,
             stroke,
             strokeWidth,
-        )        // Grids are only ever whole pages of a sheet, never placed inside a table.
+        )
+        // Shapes are only ever placed on slides, which are never moved.
+        is PageItem.Shape -> this
+        // Grids are only ever whole pages of a sheet, never placed inside a table.
         is PageItem.Grid -> this
     }
 
@@ -487,7 +524,12 @@ object OfficeLayout {
         val height = section.heightPt * UNITS_PER_POINT
         val items = mutableListOf<PageItem>()
 
-        section.items.forEach { item ->
+        // Which slide item, and which paragraph of it, each drawn item came from.
+        val sourceItem = ArrayList<Int>()
+        val sourceParagraph = ArrayList<Int>()
+
+        section.items.forEachIndexed { number, item ->
+            val start = items.size
             val bounds = RectF(
                 item.xPt * UNITS_PER_POINT,
                 item.yPt * UNITS_PER_POINT,
@@ -495,33 +537,237 @@ object OfficeLayout {
                 (item.yPt + item.heightPt) * UNITS_PER_POINT,
             )
             when (item) {
-                is SlideItem.Picture -> items += PageItem.Image(item.data, bounds)
-                is SlideItem.Shape -> items += PageItem.Box(
-                    bounds,
-                    item.fill,
-                    item.stroke,
-                    if (item.stroke != 0) TABLE_LINE_UNITS else 0f,
-                )
-                is SlideItem.Text -> {
-                    if (item.fill != 0) items += PageItem.Box(bounds, item.fill, 0, 0f)
-                    val inner = max(MIN_CONTENT_UNITS, bounds.width() - 2 * SLIDE_PAD)
-                    val layouts = item.paragraphs.map { buildLayout(it, inner) }
-                    val total = layouts.sumOf { it.height.toDouble() }.toFloat()
-                    var y = when (item.verticalAlign) {
-                        1 -> bounds.top + (bounds.height() - total) / 2f
-                        2 -> bounds.bottom - total - SLIDE_PAD
-                        else -> bounds.top + SLIDE_PAD
-                    }.coerceAtLeast(bounds.top)
-                    layouts.forEach { layout ->
-                        items += PageItem.Text(layout, bounds.left + SLIDE_PAD, y, 0, layout.lineCount - 1)
-                        y += layout.height
-                    }
-                }
+                is SlideItem.Picture -> items += slidePicture(item, bounds)
+                is SlideItem.Shape -> items += slideShape(item, bounds)
+                is SlideItem.Text -> slideText(item, bounds, items)
+            }
+            var paragraph = 0
+            for (index in start until items.size) {
+                sourceItem += number
+                sourceParagraph += if (item is SlideItem.Text && items[index] is PageItem.Text) paragraph++ else -1
             }
         }
+        val playback = if (section.transition == null && section.steps.isEmpty()) {
+            null
+        } else {
+            SlidePlayback(
+                section.transition,
+                section.steps,
+                sourceItem.toIntArray(),
+                sourceParagraph.toIntArray(),
+                items.map(::boundsOf),
+                width,
+                height,
+            )
+        }
         return listOf(
-            LaidOutPage(width, height, items, section.background, sectionIndex, section.title),
+            LaidOutPage(width, height, items, section.background, sectionIndex, section.title, playback),
         )
+    }
+
+    private fun boundsOf(item: PageItem): RectF = when (item) {
+        is PageItem.Text -> RectF(item.x, item.y, item.x + item.layout.width, item.y + item.height)
+        is PageItem.Image -> RectF(item.bounds)
+        is PageItem.Box -> RectF(item.bounds)
+        is PageItem.Shape -> RectF().also { item.fillPath.computeBounds(it, true) }
+        is PageItem.Grid -> RectF()
+    }
+
+    private fun slidePicture(item: SlideItem.Picture, bounds: RectF) = PageItem.Image(
+        item.data,
+        bounds,
+        crop = item.crop,
+        alpha = item.alpha,
+        matrix = SlideShapes.transform(bounds, item.rotation, item.flipH, item.flipV),
+        outline = if (item.preset == "rect") null else SlideShapes.preset(item.preset, bounds, emptyMap()),
+        onSlide = true,
+    )
+
+    private fun slideShape(item: SlideItem.Shape, bounds: RectF): PageItem.Shape {
+        val strokeWidth = if (item.stroke == 0) {
+            0f
+        } else {
+            (if (item.strokeWidthPt > 0f) item.strokeWidthPt else 0.6f) * UNITS_PER_POINT
+        }
+        val custom = item.custom
+        val fillPath = if (custom != null) {
+            SlideShapes.custom(custom, bounds, filled = true)
+        } else {
+            SlideShapes.preset(item.preset, bounds, item.adjust)
+        }
+        val strokePath = if (custom != null) SlideShapes.custom(custom, bounds, filled = false) else fillPath
+        val matrix = SlideShapes.transform(bounds, item.rotation, item.flipH, item.flipV)
+
+        val heads = mutableListOf<Path>()
+        if (strokeWidth > 0f) {
+            val size = max(strokeWidth * 3.5f, 6f * UNITS_PER_POINT)
+            if (item.headArrow) {
+                heads += SlideShapes.arrowHead(bounds.right, bounds.bottom, bounds.left, bounds.top, size)
+            }
+            if (item.tailArrow) {
+                heads += SlideShapes.arrowHead(bounds.left, bounds.top, bounds.right, bounds.bottom, size)
+            }
+        }
+        if (matrix != null) {
+            fillPath.transform(matrix)
+            if (strokePath !== fillPath) strokePath.transform(matrix)
+            heads.forEach { it.transform(matrix) }
+        }
+        return PageItem.Shape(
+            fillPath = fillPath,
+            strokePath = strokePath,
+            fill = item.fill,
+            shader = item.gradient?.let { SlideShapes.gradient(it, bounds) },
+            stroke = item.stroke,
+            strokeWidth = strokeWidth,
+            dash = item.dash?.takeIf { strokeWidth > 0f }
+                ?.let { pattern -> FloatArray(pattern.size) { pattern[it] * strokeWidth } },
+            heads = heads,
+        )
+    }
+
+    private fun slideText(item: SlideItem.Text, bounds: RectF, items: MutableList<PageItem>) {
+        if (item.fill != 0) items += PageItem.Box(bounds, item.fill, 0, 0f)
+        val left = bounds.left + item.insetLeftPt * UNITS_PER_POINT
+        val right = bounds.right - item.insetRightPt * UNITS_PER_POINT
+        val top = bounds.top + item.insetTopPt * UNITS_PER_POINT
+        val bottom = bounds.bottom - item.insetBottomPt * UNITS_PER_POINT
+        val inner = max(MIN_CONTENT_UNITS, right - left)
+
+        val layouts = item.paragraphs.map { paragraph ->
+            if (item.wrap) {
+                buildSlideLayout(paragraph, inner)
+            } else {
+                // A box that does not wrap grows to fit its text, about the side it is aligned to.
+                val natural = buildSlideLayout(paragraph, UNWRAPPED_UNITS)
+                var widest = 0f
+                for (line in 0 until natural.lineCount) widest = max(widest, natural.getLineMax(line))
+                buildSlideLayout(paragraph, max(inner, ceil(widest) + 2f))
+            }
+        }
+        // Space before the first paragraph and after the last does not move the block.
+        var total = 0f
+        layouts.forEachIndexed { index, layout ->
+            if (index > 0) total += item.paragraphs[index].spaceBeforePt * UNITS_PER_POINT
+            total += layout.height
+            if (index < layouts.lastIndex) total += item.paragraphs[index].spaceAfterPt * UNITS_PER_POINT
+        }
+        var y = when (item.verticalAlign) {
+            1 -> (top + bottom - total) / 2f
+            2 -> bottom - total
+            else -> top
+        }
+        val matrix = SlideShapes.transform(bounds, item.rotation, flipH = false, flipV = false)
+        layouts.forEachIndexed { index, layout ->
+            val paragraph = item.paragraphs[index]
+            if (index > 0) y += paragraph.spaceBeforePt * UNITS_PER_POINT
+            val x = when (paragraph.align) {
+                Align.CENTRE -> left + (inner - layout.width) / 2f
+                Align.RIGHT -> right - layout.width
+                else -> left
+            }
+            items += PageItem.Text(layout, x, y, 0, layout.lineCount - 1, matrix, clip = false)
+            y += layout.height + paragraph.spaceAfterPt * UNITS_PER_POINT
+        }
+    }
+
+    /** One paragraph on a slide: exact fonts and sizes, PowerPoint's line height and indents. */
+    private fun buildSlideLayout(paragraph: Paragraph, width: Float): StaticLayout {
+        val builder = SpannableStringBuilder()
+        var leading = true
+        paragraph.spans.forEach { span ->
+            if (span.text.isEmpty()) return@forEach
+            val start = builder.length
+            var text = wrappingLikePowerPoint(span.text)
+            // Spaces a line starts with keep their width when the paragraph is justified.
+            if (leading && paragraph.align == Align.JUSTIFY) {
+                val spaces = text.takeWhile { it == ' ' }.length
+                text = "\u00A0".repeat(spaces) + text.substring(spaces)
+                leading = spaces == span.text.length
+            }
+            builder.append(text)
+            val end = builder.length
+            fun mark(what: Any) =
+                builder.setSpan(what, start, end, SpannableStringBuilder.SPAN_EXCLUSIVE_EXCLUSIVE)
+
+            val family = if (span.monospace) "monospace" else span.fontFamily
+            mark(
+                SlideFontSpan(
+                    SlideFonts.typeface(family, span.bold, span.italic),
+                    safeSize(span.sizePt) * UNITS_PER_POINT,
+                    span.letterSpacingPt * UNITS_PER_POINT,
+                    span.script,
+                ),
+            )
+            if (span.underline) mark(UnderlineSpan())
+            if (span.strike) mark(StrikethroughSpan())
+            mark(ForegroundColorSpan(span.colour))
+            if (span.highlight != 0) mark(BackgroundColorSpan(span.highlight))
+        }
+        if (builder.isEmpty()) builder.append('\u200B')
+
+        val lead = paragraph.spans.firstOrNull()
+        val size = safeSize(lead?.sizePt ?: TextSpan.DEFAULT_SIZE_PT) * UNITS_PER_POINT
+        val margin = max(0f, (paragraph.marginLeftPt + paragraph.indentPt) * UNITS_PER_POINT)
+        var first = max(0f, margin + paragraph.firstIndentPt * UNITS_PER_POINT)
+        var rest = margin
+        var markerPaint: TextPaint? = null
+        val markerX = first
+        val marker = paragraph.marker
+        if (marker != null) {
+            markerPaint = TextPaint(PAINT_FLAGS).apply {
+                // The round bullet is drawn small, as Office's own fonts draw it.
+                typeface = SlideFonts.typeface(if (marker == "\u2022") "Calibri" else lead?.fontFamily, false, false)
+                textSize = size * paragraph.markerScale.coerceIn(0.25f, 4f)
+                color = if (paragraph.markerColour != 0) paragraph.markerColour else lead?.colour ?: Color.BLACK
+            }
+            // The text starts at the margin, or just past a bullet too wide to fit before it.
+            val after = first + markerPaint.measureText(marker)
+            first = max(margin, after + if (after > margin) size * 0.25f else 0f)
+            if (paragraph.firstIndentPt == 0f) rest = first
+        }
+        val limit = width * 0.8f
+        val everything = SpannableStringBuilder.SPAN_INCLUSIVE_INCLUSIVE
+        builder.setSpan(
+            SlideMargin(min(first, limit).toInt(), min(rest, limit).toInt(), marker, markerX, markerPaint),
+            0, builder.length, everything,
+        )
+        builder.setSpan(
+            SlideLineHeight(
+                paragraph.lineSpacing.takeIf { it.isFinite() }?.coerceIn(0.5f, 4f) ?: 1f,
+                paragraph.lineHeightPt * UNITS_PER_POINT,
+            ),
+            0, builder.length, everything,
+        )
+        val stops = paragraph.tabStopsPt.map { it * UNITS_PER_POINT }.toMutableList()
+        var next = stops.maxOrNull() ?: 0f
+        repeat(MAX_TABS) {
+            next = (floor(next / TAB_UNITS) + 1) * TAB_UNITS
+            stops += next
+        }
+        stops.forEach { builder.setSpan(TabStopSpan.Standard(it.toInt()), 0, builder.length, everything) }
+
+        val paint = TextPaint(PAINT_FLAGS).apply {
+            textSize = size
+            color = Color.BLACK
+        }
+        val alignment = when (paragraph.align) {
+            Align.CENTRE -> Layout.Alignment.ALIGN_CENTER
+            Align.RIGHT -> Layout.Alignment.ALIGN_OPPOSITE
+            else -> Layout.Alignment.ALIGN_NORMAL
+        }
+        return StaticLayout.Builder
+            .obtain(builder, 0, builder.length, paint, width.toInt().coerceAtLeast(1))
+            .setAlignment(alignment)
+            .setIncludePad(false)
+            .setBreakStrategy(Layout.BREAK_STRATEGY_SIMPLE)
+            .setHyphenationFrequency(Layout.HYPHENATION_FREQUENCY_NONE)
+            .apply {
+                if (paragraph.align == Align.JUSTIFY) {
+                    setJustificationMode(Layout.JUSTIFICATION_MODE_INTER_WORD)
+                }
+            }
+            .build()
     }
 
     // ---------------------------------------------------------------- text measuring
@@ -599,6 +845,28 @@ object OfficeLayout {
             .build()
     }
 
+    /**
+     * PowerPoint wraps after a hyphen and never after a slash; Android does the opposite. Invisible
+     * characters ask for the same breaks, and [plain] takes them out again for search and copying.
+     */
+    private fun wrappingLikePowerPoint(text: String): String {
+        if ('/' !in text && '-' !in text) return text
+        val out = StringBuilder(text.length + 8)
+        text.forEachIndexed { index, char ->
+            out.append(char)
+            val next = text.getOrNull(index + 1)
+            if (next == null || !next.isLetterOrDigit()) return@forEachIndexed
+            if (char == '/') out.append(WORD_JOINER)
+            if (char == '-' && index > 0 && text[index - 1].isLetter() && next.isLetter()) out.append(BREAK_HERE)
+        }
+        return out.toString()
+    }
+
+    fun plain(text: String): String = text.filterNot { it == WORD_JOINER || it == BREAK_HERE }
+
+    private const val WORD_JOINER = '\u2060'
+    private const val BREAK_HERE = '\u200B'
+
     private fun sizeOf(paragraph: Paragraph): Float {
         val first = paragraph.spans.firstOrNull()?.sizePt ?: TextSpan.DEFAULT_SIZE_PT
         return safeSize(first) * UNITS_PER_POINT
@@ -642,5 +910,11 @@ object OfficeLayout {
     /** Text sizes outside this are a broken file, and a huge one overflows the layout's ints. */
     private const val MAX_TEXT_PT = 400f
 
-    private const val SLIDE_PAD = 6f * UNITS_PER_POINT
+    /** PowerPoint's default tab stops are an inch apart. */
+    private const val TAB_UNITS = 72f * UNITS_PER_POINT
+    private const val MAX_TABS = 12
+    private const val UNWRAPPED_UNITS = 20_000f
+
+    /** Glyph widths that do not depend on the size they are drawn at, so zooming cannot rewrap. */
+    private const val PAINT_FLAGS = Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG or Paint.LINEAR_TEXT_FLAG
 }

@@ -7,8 +7,10 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
+import android.graphics.DashPathEffect
 import android.graphics.Paint
 import android.graphics.RectF
+import android.os.SystemClock
 import android.util.AttributeSet
 import android.util.LruCache
 import android.view.GestureDetector
@@ -124,7 +126,10 @@ class OfficeView @JvmOverloads constructor(
     }
 
     fun show(laidOut: OfficeLayout.LaidOutDocument) {
+        removeCallbacks(autoAdvance)
         slideShowPage = -1
+        leavingPage = -1
+        stepStarted = 0L
         document = laidOut
         generation++
         decoding.clear()
@@ -421,6 +426,26 @@ class OfficeView @JvmOverloads constructor(
 
     val isSlideShow: Boolean get() = slideShowPage >= 0
 
+    /** How many of the slide's animation steps have finished. */
+    private var stepsDone = 0
+
+    /** When the running step began, or 0 when none is running. */
+    private var stepStarted = 0L
+
+    /** The slide being left while a transition runs, or -1. */
+    private var leavingPage = -1
+    private var transitionStarted = 0L
+    private val look = SlidePlayback.Look()
+    private val autoAdvance = Runnable { advance() }
+
+    /** Where a slide show begins: the first slide that is still at least half on screen. */
+    fun slideShowStart(): Int {
+        val pages = document?.pages ?: return 0
+        val scale = this.scale
+        val first = pages.indices.firstOrNull { (pageTops[it] + pages[it].height / 2f) * scale > scrollYf }
+        return first ?: currentPage
+    }
+
     /** Present [from] full screen, one slide at a time, fitted and centred on black. */
     fun startSlideShow(from: Int) {
         val pages = document?.pages ?: return
@@ -430,70 +455,290 @@ class OfficeView @JvmOverloads constructor(
         selection = null
         slideShowPage = from.coerceIn(0, pages.size - 1)
         onPageChanged?.invoke(slideShowPage)
-        invalidate()
+        enterSlide(leaving = -1)
     }
 
     /** Leave the slide show on the slide it reached. */
     fun stopSlideShow() {
         val page = slideShowPage
         if (page < 0) return
+        removeCallbacks(autoAdvance)
         slideShowPage = -1
+        leavingPage = -1
+        stepStarted = 0L
         goToPage(page)
         invalidate()
     }
 
-    fun nextSlide() = showSlide(slideShowPage + 1)
-
-    fun previousSlide() = showSlide(slideShowPage - 1)
-
-    private fun showSlide(page: Int) {
-        val pages = document?.pages ?: return
-        if (slideShowPage < 0 || page !in pages.indices || page == slideShowPage) return
-        slideShowPage = page
-        onPageChanged?.invoke(page)
+    /** One tap forward: finish what is moving, else play the next step, else the next slide. */
+    fun advance() {
+        val playback = document?.pages?.getOrNull(slideShowPage)?.playback
+        when {
+            leavingPage >= 0 -> {
+                leavingPage = -1
+                arrived()
+            }
+            stepStarted != 0L -> finishStep()
+            playback != null && stepsDone < playback.steps.size -> startStep()
+            else -> nextSlide()
+        }
         invalidate()
     }
 
-    /** Tap the right two thirds or swipe left for the next slide; the left third goes back. */
+    /** One tap back: undo the last step, else show the slide before as it ended. */
+    fun goBack() {
+        removeCallbacks(autoAdvance)
+        val playback = document?.pages?.getOrNull(slideShowPage)?.playback
+        val automatic = playback?.steps?.firstOrNull()?.automatic == true
+        leavingPage = -1
+        when {
+            // Going back while the slide is still building itself means the slide before.
+            stepStarted != 0L && !(automatic && stepsDone == 0) -> stepStarted = 0L
+            stepsDone > if (automatic) 1 else 0 -> stepsDone--
+            else -> previousSlide()
+        }
+        invalidate()
+    }
+
+    fun nextSlide() = showSlide(slideShowPage + 1, forward = true)
+
+    fun previousSlide() = showSlide(slideShowPage - 1, forward = false)
+
+    private fun showSlide(page: Int, forward: Boolean) {
+        val pages = document?.pages ?: return
+        if (slideShowPage < 0 || page !in pages.indices || page == slideShowPage) return
+        val leaving = slideShowPage
+        slideShowPage = page
+        onPageChanged?.invoke(page)
+        if (forward) {
+            enterSlide(leaving)
+        } else {
+            removeCallbacks(autoAdvance)
+            leavingPage = -1
+            stepStarted = 0L
+            stepsDone = pages[page].playback?.steps?.size ?: 0
+            invalidate()
+        }
+    }
+
+    private fun enterSlide(leaving: Int) {
+        removeCallbacks(autoAdvance)
+        stepsDone = 0
+        stepStarted = 0L
+        val transition = document?.pages?.getOrNull(slideShowPage)?.playback?.transition
+        if (leaving >= 0 && transition != null &&
+            transition.kind != SlideTransition.Kind.NONE && transition.durationMs > 0
+        ) {
+            leavingPage = leaving
+            transitionStarted = SystemClock.uptimeMillis()
+        } else {
+            leavingPage = -1
+            arrived()
+        }
+        // Have the next slide's pictures ready, so its transition does not start on blanks.
+        document?.pages?.getOrNull(slideShowPage + 1)?.items?.forEach {
+            if (it is OfficeLayout.PageItem.Image) bitmapFor(it.data)
+        }
+        invalidate()
+    }
+
+    /** The new slide is on screen: start what starts by itself. */
+    private fun arrived() {
+        val playback = document?.pages?.getOrNull(slideShowPage)?.playback ?: return
+        if (stepsDone == 0 && playback.steps.firstOrNull()?.automatic == true) {
+            startStep()
+        } else {
+            scheduleAdvance(playback)
+        }
+    }
+
+    private fun startStep() {
+        removeCallbacks(autoAdvance)
+        stepStarted = SystemClock.uptimeMillis()
+        invalidate()
+    }
+
+    private fun finishStep() {
+        stepStarted = 0L
+        stepsDone++
+        document?.pages?.getOrNull(slideShowPage)?.playback?.let(::scheduleAdvance)
+    }
+
+    /** A slide timed to move on does so once its animations are over. */
+    private fun scheduleAdvance(playback: SlidePlayback) {
+        val after = playback.transition?.advanceAfterMs ?: 0L
+        removeCallbacks(autoAdvance)
+        if (after > 0 && stepsDone >= playback.steps.size) postDelayed(autoAdvance, after)
+    }
+
+    /** Tap the right two thirds or swipe left to go forward; the left third goes back. */
     private val slideGestures = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
         override fun onDown(e: MotionEvent): Boolean = true
 
         override fun onSingleTapUp(e: MotionEvent): Boolean {
-            if (e.x < width / 3f) previousSlide() else nextSlide()
+            if (e.x < width / 3f) goBack() else advance()
             return true
         }
 
         override fun onFling(e1: MotionEvent?, e2: MotionEvent, vx: Float, vy: Float): Boolean {
             val forward = if (abs(vx) >= abs(vy)) vx < 0f else vy < 0f
-            if (forward) nextSlide() else previousSlide()
+            if (forward) advance() else goBack()
             return true
         }
     })
 
-    private fun drawSlide(canvas: Canvas, index: Int) {
+    private fun drawSlide(canvas: Canvas) {
         canvas.drawColor(android.graphics.Color.BLACK)
-        val page = document?.pages?.getOrNull(index) ?: return
-        if (page.width <= 0f || page.height <= 0f) return
-        val fit = min(width / page.width, height / page.height)
-        val slideWidth = page.width * fit
-        val slideHeight = page.height * fit
-        val left = (width - slideWidth) / 2f
-        val top = (height - slideHeight) / 2f
+        val pages = document?.pages ?: return
+        val page = pages.getOrNull(slideShowPage) ?: return
         val filter = contentFilter
         val layer = if (filter != null) {
             canvas.saveLayer(0f, 0f, width.toFloat(), height.toFloat(), Paint().apply { colorFilter = filter })
         } else {
             -1
         }
+        val now = SystemClock.uptimeMillis()
+        val leaving = pages.getOrNull(leavingPage)
+        val transition = page.playback?.transition
+        var progress = 1f
+        if (leaving != null && transition != null) {
+            progress = ((now - transitionStarted).toFloat() / transition.durationMs).coerceIn(0f, 1f)
+        }
+
+        if (leaving != null && transition != null && progress < 1f) {
+            drawTransition(canvas, leaving, leavingPage, page, transition, progress)
+            postInvalidateOnAnimation()
+        } else {
+            if (leavingPage >= 0) {
+                leavingPage = -1
+                arrived()
+            }
+            var elapsed = if (stepStarted != 0L) now - stepStarted else -1L
+            val step = page.playback?.steps?.getOrNull(stepsDone)
+            if (elapsed >= 0 && (step == null || elapsed >= step.lengthMs)) {
+                finishStep()
+                elapsed = -1L
+            }
+            drawStage(canvas, page, slideShowPage, stepsDone, elapsed)
+            if (elapsed >= 0) postInvalidateOnAnimation()
+        }
+        if (layer >= 0) canvas.restoreToCount(layer)
+    }
+
+    private fun drawTransition(
+        canvas: Canvas,
+        old: OfficeLayout.LaidOutPage,
+        oldIndex: Int,
+        new: OfficeLayout.LaidOutPage,
+        transition: SlideTransition,
+        linear: Float,
+    ) {
+        val t = linear * linear * (3f - 2f * linear)
+        val w = width.toFloat()
+        val h = height.toFloat()
+        // Which way things travel: left and up are towards smaller coordinates.
+        val dx = when (transition.direction) {
+            'l' -> -1f
+            'r' -> 1f
+            else -> 0f
+        }
+        val dy = when (transition.direction) {
+            'u' -> -1f
+            'd' -> 1f
+            else -> 0f
+        }
+        val oldSteps = old.playback?.steps?.size ?: 0
+
+        fun drawOld() = drawStage(canvas, old, oldIndex, oldSteps, -1L)
+        fun drawNew() = drawStage(canvas, new, slideShowPage, 0, -1L)
+        fun moved(x: Float, y: Float, draw: () -> Unit) {
+            val saved = canvas.save()
+            canvas.translate(x, y)
+            draw()
+            canvas.restoreToCount(saved)
+        }
+
+        when (transition.kind) {
+            SlideTransition.Kind.PUSH -> {
+                moved(dx * w * t, dy * h * t, ::drawOld)
+                moved(-dx * w * (1 - t), -dy * h * (1 - t), ::drawNew)
+            }
+            SlideTransition.Kind.COVER -> {
+                drawOld()
+                moved(-dx * w * (1 - t), -dy * h * (1 - t), ::drawNew)
+            }
+            SlideTransition.Kind.UNCOVER -> {
+                drawNew()
+                moved(dx * w * t, dy * h * t, ::drawOld)
+            }
+            SlideTransition.Kind.WIPE, SlideTransition.Kind.SPLIT -> {
+                drawOld()
+                val saved = canvas.save()
+                if (transition.kind == SlideTransition.Kind.SPLIT) {
+                    canvas.clipRect(w / 2 * (1 - t), 0f, w / 2 * (1 + t), h)
+                } else {
+                    when (transition.direction) {
+                        'r' -> canvas.clipRect(0f, 0f, w * t, h)
+                        'u' -> canvas.clipRect(0f, h * (1 - t), w, h)
+                        'd' -> canvas.clipRect(0f, 0f, w, h * t)
+                        else -> canvas.clipRect(w * (1 - t), 0f, w, h)
+                    }
+                }
+                drawNew()
+                canvas.restoreToCount(saved)
+            }
+            else -> {
+                drawOld()
+                val saved = canvas.saveLayerAlpha(0f, 0f, w, h, (t * 255).toInt())
+                if (transition.kind == SlideTransition.Kind.ZOOM) {
+                    canvas.scale(0.5f + t / 2, 0.5f + t / 2, w / 2, h / 2)
+                }
+                drawNew()
+                canvas.restoreToCount(saved)
+            }
+        }
+    }
+
+    /** One slide fitted to the screen, as it stands part way through its animations. */
+    private fun drawStage(
+        canvas: Canvas,
+        page: OfficeLayout.LaidOutPage,
+        index: Int,
+        done: Int,
+        elapsed: Long,
+    ) {
+        if (page.width <= 0f || page.height <= 0f) return
+        val fit = min(width / page.width, height / page.height)
+        val slideWidth = page.width * fit
+        val slideHeight = page.height * fit
+        val left = (width - slideWidth) / 2f
+        val top = (height - slideHeight) / 2f
         pagePaint.color = page.background
         canvas.drawRect(left, top, left + slideWidth, top + slideHeight, pagePaint)
         val saved = canvas.save()
         canvas.clipRect(left, top, left + slideWidth, top + slideHeight)
         canvas.translate(left, top)
         canvas.scale(fit, fit)
-        drawItems(canvas, page, index, fit)
+
+        val playback = page.playback?.takeIf { it.steps.isNotEmpty() }
+        if (playback == null) {
+            drawItems(canvas, page, index, fit)
+        } else {
+            page.items.forEachIndexed { number, item ->
+                playback.look(number, done, elapsed, look)
+                if (!look.visible || look.alpha <= 0f) return@forEachIndexed
+                val before = canvas.save()
+                canvas.translate(look.dx, look.dy)
+                if (look.scale != 1f) canvas.scale(look.scale, look.scale, look.pivotX, look.pivotY)
+                look.clip?.let(canvas::clipRect)
+                if (look.alpha < 1f) {
+                    canvas.saveLayerAlpha(0f, 0f, page.width, page.height, (look.alpha * 255).toInt())
+                }
+                drawItem(canvas, item, fit)
+                canvas.restoreToCount(before)
+            }
+        }
         canvas.restoreToCount(saved)
-        if (layer >= 0) canvas.restoreToCount(layer)
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -530,7 +775,7 @@ class OfficeView @JvmOverloads constructor(
 
     override fun onDraw(canvas: Canvas) {
         if (isSlideShow) {
-            drawSlide(canvas, slideShowPage)
+            drawSlide(canvas)
             return
         }
         val pages = document?.pages ?: return
@@ -577,24 +822,7 @@ class OfficeView @JvmOverloads constructor(
     }
 
     private fun drawItems(canvas: Canvas, page: OfficeLayout.LaidOutPage, pageIndex: Int, scale: Float) {
-        page.items.forEach { item ->
-            when (item) {
-                is OfficeLayout.PageItem.Box -> {
-                    if (item.fill != 0) {
-                        fillPaint.color = item.fill
-                        canvas.drawRect(item.bounds, fillPaint)
-                    }
-                    if (item.stroke != 0 && item.strokeWidth > 0f) {
-                        strokePaint.color = item.stroke
-                        strokePaint.strokeWidth = item.strokeWidth
-                        canvas.drawRect(item.bounds, strokePaint)
-                    }
-                }
-                is OfficeLayout.PageItem.Image -> drawImage(canvas, item)
-                is OfficeLayout.PageItem.Text -> drawText(canvas, item)
-                is OfficeLayout.PageItem.Grid -> drawGrid(canvas, item, scale)
-            }
-        }
+        page.items.forEach { drawItem(canvas, it, scale) }
 
         selection?.let { (selectedPage, bounds) ->
             if (selectedPage == pageIndex) canvas.drawRect(bounds, selectionPaint)
@@ -602,6 +830,26 @@ class OfficeView @JvmOverloads constructor(
         matches.forEachIndexed { index, (matchPage, bounds) ->
             if (matchPage != pageIndex) return@forEachIndexed
             canvas.drawRect(bounds, if (index == activeMatch) activeHighlightPaint else highlightPaint)
+        }
+    }
+
+    private fun drawItem(canvas: Canvas, item: OfficeLayout.PageItem, scale: Float) {
+        when (item) {
+            is OfficeLayout.PageItem.Box -> {
+                if (item.fill != 0) {
+                    fillPaint.color = item.fill
+                    canvas.drawRect(item.bounds, fillPaint)
+                }
+                if (item.stroke != 0 && item.strokeWidth > 0f) {
+                    strokePaint.color = item.stroke
+                    strokePaint.strokeWidth = item.strokeWidth
+                    canvas.drawRect(item.bounds, strokePaint)
+                }
+            }
+            is OfficeLayout.PageItem.Image -> drawImage(canvas, item)
+            is OfficeLayout.PageItem.Shape -> drawShape(canvas, item)
+            is OfficeLayout.PageItem.Text -> drawText(canvas, item)
+            is OfficeLayout.PageItem.Grid -> drawGrid(canvas, item, scale)
         }
     }
 
@@ -615,12 +863,15 @@ class OfficeView @JvmOverloads constructor(
     private fun drawText(canvas: Canvas, item: OfficeLayout.PageItem.Text) {
         val saved = canvas.save()
         val top = item.layout.getLineTop(item.firstLine).toFloat()
-        canvas.clipRect(
-            item.x,
-            item.y,
-            item.x + item.layout.width,
-            item.y + item.height,
-        )
+        item.matrix?.let(canvas::concat)
+        if (item.clip) {
+            canvas.clipRect(
+                item.x,
+                item.y,
+                item.x + item.layout.width,
+                item.y + item.height,
+            )
+        }
         canvas.translate(item.x, item.y - top)
         item.layout.draw(canvas)
         canvas.restoreToCount(saved)
@@ -844,10 +1095,52 @@ class OfficeView @JvmOverloads constructor(
         val bitmap = bitmapFor(item.data)
         if (bitmap == null) {
             // Still decoding, or not a picture this phone can read: hold its place on the page.
-            canvas.drawRect(item.bounds, placeholderPaint)
+            if (!item.onSlide) canvas.drawRect(item.bounds, placeholderPaint)
             return
         }
-        canvas.drawBitmap(bitmap, null, item.bounds, imagePaint)
+        val crop = item.crop
+        if (crop == null && item.matrix == null && item.outline == null && item.alpha >= 1f) {
+            canvas.drawBitmap(bitmap, null, item.bounds, imagePaint)
+            return
+        }
+        val saved = canvas.save()
+        item.matrix?.let(canvas::concat)
+        item.outline?.let(canvas::clipPath)
+        var target = item.bounds
+        if (crop != null) {
+            // Draw the whole picture larger than its frame, so the frame shows the part kept.
+            val wide = item.bounds.width() / (1f - crop[0] - crop[2]).coerceAtLeast(0.01f)
+            val high = item.bounds.height() / (1f - crop[1] - crop[3]).coerceAtLeast(0.01f)
+            val left = item.bounds.left - crop[0] * wide
+            val top = item.bounds.top - crop[1] * high
+            target = RectF(left, top, left + wide, top + high)
+            canvas.clipRect(item.bounds)
+        }
+        val alpha = imagePaint.alpha
+        imagePaint.alpha = (item.alpha * 255).toInt()
+        canvas.drawBitmap(bitmap, null, target, imagePaint)
+        imagePaint.alpha = alpha
+        canvas.restoreToCount(saved)
+    }
+
+    private fun drawShape(canvas: Canvas, item: OfficeLayout.PageItem.Shape) {
+        if (item.fill != 0 || item.shader != null) {
+            fillPaint.color = if (item.shader != null) 0xFF000000.toInt() else item.fill
+            fillPaint.shader = item.shader
+            canvas.drawPath(item.fillPath, fillPaint)
+            fillPaint.shader = null
+        }
+        if (item.stroke != 0 && item.strokeWidth > 0f) {
+            strokePaint.color = item.stroke
+            strokePaint.strokeWidth = item.strokeWidth
+            strokePaint.pathEffect = item.dash?.let { DashPathEffect(it, 0f) }
+            canvas.drawPath(item.strokePath, strokePaint)
+            strokePaint.pathEffect = null
+            if (item.heads.isNotEmpty()) {
+                fillPaint.color = item.stroke
+                item.heads.forEach { canvas.drawPath(it, fillPaint) }
+            }
+        }
     }
 
     /**
@@ -919,7 +1212,7 @@ class OfficeView @JvmOverloads constructor(
                 if (bounds.contains(localX, localY)) {
                     val start = item.layout.getLineStart(item.firstLine)
                     val end = item.layout.getLineEnd(item.lastLine)
-                    val text = item.layout.text.subSequence(start, end).toString().trim()
+                    val text = OfficeLayout.plain(item.layout.text.subSequence(start, end).toString()).trim()
                     if (text.isNotEmpty()) return Triple(index, bounds, text)
                 }
             }
@@ -947,7 +1240,7 @@ class OfficeView @JvmOverloads constructor(
                         val start = item.layout.getLineStart(item.firstLine)
                         val end = item.layout.getLineEnd(item.lastLine)
                         if (end <= start) continue
-                        val haystack = item.layout.text.subSequence(start, end).toString()
+                        val haystack = OfficeLayout.plain(item.layout.text.subSequence(start, end).toString())
                         var from = 0
                         while (found.size < limit) {
                             val at = haystack.indexOf(needle, from, ignoreCase = true)
@@ -1030,6 +1323,7 @@ class OfficeView @JvmOverloads constructor(
 
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()
+        removeCallbacks(autoAdvance)
         zoomAnimator?.cancel()
         // Decodes still in flight are ignored when they land; coming back decodes afresh.
         generation++

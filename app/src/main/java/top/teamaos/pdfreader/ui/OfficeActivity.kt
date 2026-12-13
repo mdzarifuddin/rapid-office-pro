@@ -42,6 +42,7 @@ import top.teamaos.pdfreader.databinding.ActivityOfficeBinding
 import top.teamaos.pdfreader.office.OfficeDocument
 import top.teamaos.pdfreader.office.OfficeFormats
 import top.teamaos.pdfreader.office.OfficeLayout
+import top.teamaos.pdfreader.office.SlideFonts
 import top.teamaos.pdfreader.view.ColorMode
 import kotlin.math.log2
 import kotlin.math.max
@@ -308,6 +309,7 @@ class OfficeActivity : AppCompatActivity() {
                         when (val opened = OfficeFormats.open(file, name)) {
                             is OfficeFormats.Opened.Document -> {
                                 val parsed = android.os.SystemClock.elapsedRealtime()
+                                SlideFonts.init(applicationContext.assets)
                                 val laidOut = OfficeLayout.paginate(opened.document)
                                 // How long opening took, by stage: the first thing to look at when
                                 // a big file feels slow.
@@ -917,7 +919,7 @@ class OfficeActivity : AppCompatActivity() {
         window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         // Upright or sideways, whichever way the phone is held: the slide is fitted either way.
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_USER
-        binding.officeView.startSlideShow(binding.officeView.currentPage)
+        binding.officeView.startSlideShow(binding.officeView.slideShowStart())
         applyHeaderInset()
         Toast.makeText(this, R.string.slideshow_hint, Toast.LENGTH_SHORT).show()
     }

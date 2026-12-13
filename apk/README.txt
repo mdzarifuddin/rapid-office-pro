@@ -1,7 +1,7 @@
-Rapid Office Pro — v1.2
+Rapid Office Pro — v1.3
 =======================
 
-RapidOfficePro-v1.2-b14.apk  — signed release build. Install this on your phone.
+RapidOfficePro-v1.3-b15.apk  — signed release build. Install this on your phone.
 
 A fast reader for PDF, Word, Excel, PowerPoint, OpenDocument, CSV, web pages and text files.
 It installs straight over Rapid PDF and the earlier Rapid Office Pro 2.x builds and keeps your
@@ -53,8 +53,14 @@ smooth however big the sheet is. Pinch out to see all of it; zoom in much furthe
 normal page.
 
 PowerPoint and other presentations have a Slide show button (▶) at the top: full screen,
-upright or sideways — it turns with the phone — one slide at a time. Tap or swipe for the next slide, tap the left edge to go back,
-press Back to finish.
+upright or sideways — it turns with the phone — one slide at a time. Tap or swipe for the next
+animation or slide, tap the left edge to go back, press Back to finish. A .pptx plays its own
+slide transitions and click-by-click animations.
+
+A .pptx is drawn with its own design: theme colours and fonts, backgrounds, master and layout
+artwork, shapes, lines, gradients, picture cropping, tables, bullets and links. Charts are
+marked with a box, shadows and 3-D effects are not drawn, and a Morph transition plays as a
+fade.
 
 Word, Excel and PowerPoint files from 2007 onwards are read fully: text with its bold,
 italic, underline, colour, size and alignment; headings; bulleted and numbered lists;
@@ -144,6 +150,22 @@ up front.
 
 Office files are measured once when opened and never again — zooming is a matrix, not a
 re-layout — so a Word file stays sharp at any zoom without re-rendering anything.
+
+
+What changed in 1.3
+-------------------
+PowerPoint (.pptx) looks like it does on a computer
+- Slide, layout and master backgrounds, pictures and theme colours are all used, so dark designs
+  stay dark and pictures no longer go missing.
+- Fonts with the same letter widths as Calibri, Times New Roman, Cambria and Georgia are built
+  in, so lines break where they do in PowerPoint.
+- Shapes, lines, arrows, gradients, cropped pictures, tables, bullets, spacing, alignment, links,
+  slide numbers and dates are drawn.
+- The slide show plays slide transitions and animations. A tap plays the next step; tapping the
+  left edge undoes it.
+- The slide show starts from the slide at the top of the screen instead of one further on.
+- OpenDocument slides (.odp) keep their background and box colours, so light text on a dark slide
+  can be read again.
 
 
 What changed in 1.2
