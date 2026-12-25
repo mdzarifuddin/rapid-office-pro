@@ -35,3 +35,11 @@ Phones running the app find the release through the GitHub API. It must be marke
 
 The signing key (`keystore/`, `keystore.properties`) is deliberately not in this repository. Keep
 a backup of it: an update signed with any other key cannot install over the existing app.
+
+## Changelog
+
+### v1.4 (2026-12-25)
+- Security: `allowBackup=false` + data-extraction rules so the recent-documents list and
+  preferences cannot be pulled via adb/cloud backup or device-to-device transfer.
+- Bumped to versionCode 16 / name 1.4. (App was already R8-enabled with no committed
+  secrets and a real light/dark theme, so no redesign was needed.)
